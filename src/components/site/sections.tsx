@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Link } from "@tanstack/react-router";
 import {
   ArrowRight, Bell, BarChart3, CalendarCheck, Check, CheckCircle2, ClipboardList, Clock, FileQuestion,
@@ -113,18 +113,31 @@ const CALL_LINES = [
 // Chips and the message count at which each appears.
 const CALL_CHIPS = [{ label: "5 yrs", after: 4 }, { label: "Logistics", after: 4 }, { label: "4 wks notice", after: 6 }, { label: "Hybrid", after: 6 }];
 const speakMs = (t: string) => Math.min(4000, Math.max(1500, t.length * 60));
+const CALL_READ_PAUSE_MS = 650;
+const CALL_TYPING_LEAD_MS = 900;
+const callTimeMs = (at: string) => {
+  const [minutes = "0", seconds = "0"] = at.split(":");
+  return (Number(minutes) * 60 + Number(seconds)) * 1000;
+};
+const formatCallTime = (seconds: number) => {
+  const safe = Math.max(0, Math.floor(seconds));
+  return `${String(Math.floor(safe / 60)).padStart(2, "0")}:${String(safe % 60).padStart(2, "0")}`;
+};
+const LAST_CALL_LINE = CALL_LINES[CALL_LINES.length - 1]!;
+const FINAL_CALL_MS = callTimeMs(LAST_CALL_LINE.at) + speakMs(LAST_CALL_LINE.text) + CALL_READ_PAUSE_MS;
+const FINAL_CALL_SECONDS = Math.floor(FINAL_CALL_MS / 1000);
 // Fixed pseudo-random amplitudes/durations so SSR and client match.
 const WAVE_BARS = Array.from({ length: 28 }, (_, i) => ({
   amp: 0.35 + ((Math.sin(i * 12.9898) * 43758.5453) % 1 + 1) % 1 * 0.65,
   dur: 0.45 + ((i * 7) % 5) * 0.08,
   delay: -((i * 37) % 11) * 0.06,
 }));
-function WaveRow({ label, active, paused, tone }: { label: string; active: boolean; paused: boolean; tone: string }) {
+function WaveRow({ label, status, active, paused, tone }: { label: string; status: string; active: boolean; paused: boolean; tone: string }) {
   return (
     <div className="flex items-center gap-3">
       <div className="w-16 shrink-0 sm:w-20">
         <p className="text-[11px] font-semibold leading-tight">{label}</p>
-        <p className="text-[10px] leading-tight text-muted-foreground">{active ? "Speaking" : "Listening"}</p>
+        <p className="text-[10px] leading-tight text-muted-foreground">{status}</p>
       </div>
       <div className="wave flex h-6 min-w-0 flex-1 items-center justify-between gap-[3px]" data-active={active} data-paused={paused}>
         {WAVE_BARS.map((b, i) => (
@@ -135,71 +148,209 @@ function WaveRow({ label, active, paused, tone }: { label: string; active: boole
     </div>
   );
 }
-type CallStep = { connected: boolean; count: number; typing: boolean; fading?: boolean; ms: number };
-const CALL_STEPS: CallStep[] = (() => {
-  const s: CallStep[] = [{ connected: false, count: 0, typing: false, ms: 1500 }];
-  CALL_LINES.forEach((_, i) => {
-    s.push({ connected: true, count: i, typing: true, ms: 1000 });
-    const speak = speakMs(CALL_LINES[i]!.text);
-    s.push({ connected: true, count: i + 1, typing: false, ms: speak + (i === CALL_LINES.length - 1 ? 4000 : 600) });
-  });
-  s.push({ connected: true, count: CALL_LINES.length, typing: false, fading: true, ms: 500 });
-  return s;
-})();
-const FINAL_STEP = CALL_STEPS.length - 2;
+type PlaybackState = {
+  phase: "ready" | "playing" | "complete";
+  count: number;
+  speakingIndex: number | null;
+  typing: boolean;
+  elapsedSeconds: number;
+};
+const READY_PLAYBACK: PlaybackState = { phase: "ready", count: 0, speakingIndex: null, typing: false, elapsedSeconds: 0 };
 
 function CallMockup() {
   const rootRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const [step, setStep] = useState(0);
+  const [playback, setPlayback] = useState<PlaybackState>(READY_PLAYBACK);
   const [visible, setVisible] = useState(false);
   const [reduced, setReduced] = useState(false);
   const [tabHidden, setTabHidden] = useState(false);
-  const [speaking, setSpeaking] = useState(false);
+  const timersRef = useRef(new Set<number>());
+  const intervalsRef = useRef(new Set<number>());
+  const firedEventsRef = useRef(new Set<string>());
+  const runIdRef = useRef(0);
+  const activeElapsedRef = useRef(0);
+  const activeSegmentStartRef = useRef<number | null>(null);
+  const reducedRef = useRef(false);
+  const hasStartedRef = useRef(false);
+
+  const clearTimers = useCallback(() => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    intervalsRef.current.forEach((id) => window.clearInterval(id));
+    timersRef.current.clear();
+    intervalsRef.current.clear();
+    activeSegmentStartRef.current = null;
+  }, []);
+
+  const finishImmediately = useCallback(() => {
+    clearTimers();
+    runIdRef.current += 1;
+    activeElapsedRef.current = 0;
+    firedEventsRef.current.clear();
+    hasStartedRef.current = true;
+    setPlayback({ phase: "complete", count: CALL_LINES.length, speakingIndex: null, typing: false, elapsedSeconds: FINAL_CALL_SECONDS });
+  }, [clearTimers]);
+
+  const beginDemo = useCallback(() => {
+    if (reducedRef.current) {
+      finishImmediately();
+      return;
+    }
+    clearTimers();
+    runIdRef.current += 1;
+    firedEventsRef.current.clear();
+    activeElapsedRef.current = 0;
+    setPlayback({ phase: "playing", count: 0, speakingIndex: null, typing: false, elapsedSeconds: 0 });
+  }, [clearTimers, finishImmediately]);
+
+  const replayDemo = useCallback(() => {
+    if (reducedRef.current) {
+      finishImmediately();
+      return;
+    }
+    clearTimers();
+    runIdRef.current += 1;
+    firedEventsRef.current.clear();
+    activeElapsedRef.current = 0;
+    setPlayback(READY_PLAYBACK);
+    const id = window.setTimeout(() => {
+      timersRef.current.delete(id);
+      beginDemo();
+    }, 200);
+    timersRef.current.add(id);
+  }, [beginDemo, clearTimers, finishImmediately]);
 
   useEffect(() => {
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const apply = () => { setReduced(mq.matches); if (mq.matches) setStep(FINAL_STEP); };
+    const apply = () => {
+      reducedRef.current = mq.matches;
+      setReduced(mq.matches);
+      if (mq.matches) finishImmediately();
+    };
     apply();
     mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [finishImmediately]);
+
+  useEffect(() => {
     const el = rootRef.current;
     let io: IntersectionObserver | undefined;
     if (el && typeof IntersectionObserver !== "undefined") {
       io = new IntersectionObserver(([e]) => setVisible(!!e?.isIntersecting));
       io.observe(el);
-    }
+    } else setVisible(true);
     const onVis = () => setTabHidden(document.hidden);
     onVis();
     document.addEventListener("visibilitychange", onVis);
-    return () => { mq.removeEventListener("change", apply); io?.disconnect(); document.removeEventListener("visibilitychange", onVis); };
+    return () => { io?.disconnect(); document.removeEventListener("visibilitychange", onVis); };
   }, []);
 
   useEffect(() => {
-    if (reduced || !visible || tabHidden) return;
-    const t = window.setTimeout(() => setStep((s) => (s + 1) % CALL_STEPS.length), (CALL_STEPS[step]?.ms ?? 1000));
-    return () => window.clearTimeout(t);
-  }, [step, visible, reduced, tabHidden]);
+    if (!visible || hasStartedRef.current) return;
+    hasStartedRef.current = true;
+    if (reduced) finishImmediately();
+    else beginDemo();
+  }, [visible, reduced, beginDemo, finishImmediately]);
 
-  const cur = CALL_STEPS[step] ?? CALL_STEPS[0]!;
-  // Speaking window starts when a message appears; synced to the step timeline.
   useEffect(() => {
-    const s = CALL_STEPS[step];
-    if (reduced || !s || s.typing || s.fading || s.count === 0) { setSpeaking(false); return; }
-    setSpeaking(true);
-    const t = window.setTimeout(() => setSpeaking(false), speakMs(CALL_LINES[s.count - 1]!.text));
-    return () => window.clearTimeout(t);
-  }, [step, reduced]);
-  const speaker = speaking ? CALL_LINES[cur.count - 1] : undefined;
-  const wavePaused = !visible || tabHidden;
+    if (playback.phase !== "playing" || !visible || tabHidden) return;
+    const runId = runIdRef.current;
+    const segmentStart = performance.now();
+    activeSegmentStartRef.current = segmentStart;
+    const elapsedMs = () => activeElapsedRef.current + performance.now() - segmentStart;
+    const localTimeouts: number[] = [];
+
+    const events: Array<{ key: string; at: number; run: (elapsed: number) => void }> = [];
+    CALL_LINES.forEach((line, i) => {
+      const at = callTimeMs(line.at);
+      const previous = CALL_LINES[i - 1];
+      const typingAt = previous
+        ? Math.max(at - CALL_TYPING_LEAD_MS, callTimeMs(previous.at) + speakMs(previous.text) + CALL_READ_PAUSE_MS)
+        : Math.max(0, at - CALL_TYPING_LEAD_MS);
+      events.push({
+        key: `typing-${i}`,
+        at: typingAt,
+        run: (elapsed) => setPlayback((state) => state.phase === "playing"
+          ? { ...state, speakingIndex: null, typing: true, elapsedSeconds: Math.floor(elapsed / 1000) }
+          : state),
+      });
+      events.push({
+        key: `message-${i}`,
+        at,
+        run: (elapsed) => setPlayback((state) => state.phase === "playing"
+          ? { ...state, count: i + 1, speakingIndex: i, typing: false, elapsedSeconds: Math.floor(elapsed / 1000) }
+          : state),
+      });
+      events.push({
+        key: `finish-${i}`,
+        at: at + speakMs(line.text) + CALL_READ_PAUSE_MS,
+        run: (elapsed) => setPlayback((state) => state.phase === "playing" && state.speakingIndex === i
+          ? { ...state, speakingIndex: null, typing: false, elapsedSeconds: Math.floor(elapsed / 1000) }
+          : state),
+      });
+    });
+    events.push({
+      key: "complete",
+      at: FINAL_CALL_MS,
+      run: () => setPlayback((state) => state.phase === "playing"
+        ? { phase: "complete", count: CALL_LINES.length, speakingIndex: null, typing: false, elapsedSeconds: FINAL_CALL_SECONDS }
+        : state),
+    });
+    events.sort((a, b) => a.at - b.at);
+
+    events.forEach((event) => {
+      if (firedEventsRef.current.has(event.key)) return;
+      const id = window.setTimeout(() => {
+        timersRef.current.delete(id);
+        if (runIdRef.current !== runId) return;
+        firedEventsRef.current.add(event.key);
+        event.run(elapsedMs());
+      }, Math.max(0, event.at - elapsedMs()));
+      timersRef.current.add(id);
+      localTimeouts.push(id);
+    });
+
+    const intervalId = window.setInterval(() => {
+      const elapsed = Math.floor(elapsedMs() / 1000);
+      setPlayback((state) => state.phase === "playing" ? { ...state, elapsedSeconds: elapsed } : state);
+    }, 1000);
+    intervalsRef.current.add(intervalId);
+
+    return () => {
+      localTimeouts.forEach((id) => {
+        window.clearTimeout(id);
+        timersRef.current.delete(id);
+      });
+      window.clearInterval(intervalId);
+      intervalsRef.current.delete(intervalId);
+      if (activeSegmentStartRef.current === segmentStart) {
+        activeElapsedRef.current += performance.now() - segmentStart;
+        activeSegmentStartRef.current = null;
+      }
+    };
+  }, [playback.phase, visible, tabHidden]);
+
+  useEffect(() => () => {
+    clearTimers();
+    runIdRef.current += 1;
+  }, [clearTimers]);
+
   useEffect(() => {
     const el = listRef.current;
-    if (el) el.scrollTop = el.scrollHeight; // scrolls inside the card only
-  }, [cur.count, cur.typing]);
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [playback.count, playback.typing]);
 
-  const ended = cur.count === CALL_LINES.length;
-  const status = !cur.connected ? "Calling..." : ended ? "Call ended" : "Screening call in progress";
-  const timer = cur.count ? (CALL_LINES[cur.count - 1]?.at ?? "00:00") : "00:00";
-  const nextAi = CALL_LINES[cur.count]?.ai ?? true;
+  const ended = playback.phase === "complete";
+  const status = playback.phase === "ready" ? "Ready" : ended ? "Call complete" : "Screening call in progress";
+  const timer = formatCallTime(playback.elapsedSeconds);
+  const nextAi = CALL_LINES[playback.count]?.ai ?? true;
+  const activeSpeaker = playback.speakingIndex === null ? undefined : CALL_LINES[playback.speakingIndex];
+  const rowStatus = (ai: boolean) => {
+    if (playback.phase === "ready") return "Ready";
+    if (ended) return "Ended";
+    if (activeSpeaker) return activeSpeaker.ai === ai ? "Speaking" : "Listening";
+    return "Listening";
+  };
+  const wavePaused = !visible || tabHidden;
   const anim = reduced ? "" : "animate-in fade-in slide-in-from-bottom-2 duration-500";
 
   return (
@@ -207,9 +358,9 @@ function CallMockup() {
       <div className="box-border rounded-2xl border border-on-navy/10 bg-card p-5 text-card-foreground shadow-lift">
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b pb-4">
           <div className="flex min-w-0 flex-1 items-center gap-3">
-            <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-teal-soft text-teal-strong"><PhoneCall className={`h-5 w-5 ${!cur.connected && !reduced ? "animate-pulse" : ""}`} aria-hidden /></span>
+            <span className="grid h-10 w-10 shrink-0 place-items-center rounded-full bg-teal-soft text-teal-strong"><PhoneCall className="h-5 w-5" aria-hidden /></span>
             <div className="min-w-0">
-              <p className="text-sm font-semibold" aria-live="off">{status}</p>
+              <p className="min-h-10 text-sm font-semibold sm:min-h-0" aria-live="off">{status}</p>
               <p className="text-xs text-muted-foreground">Warehouse Supervisor role · <span className="tabular-nums">{timer}</span></p>
             </div>
           </div>
@@ -218,43 +369,49 @@ function CallMockup() {
           </span>
         </div>
         <div aria-hidden className="mt-4 flex h-[84px] flex-col justify-center gap-2 rounded-xl border bg-secondary px-3 py-2.5">
-          <WaveRow label="Terry (AI)" active={!!speaker?.ai} paused={wavePaused} tone="bg-teal-strong" />
-          <WaveRow label="Candidate" active={!!speaker && !speaker.ai} paused={wavePaused} tone="bg-navy-soft" />
+          <WaveRow label="Terry (AI)" status={rowStatus(true)} active={activeSpeaker?.ai === true} paused={wavePaused} tone="bg-teal-strong" />
+          <WaveRow label="Candidate" status={rowStatus(false)} active={activeSpeaker?.ai === false} paused={wavePaused} tone="bg-navy-soft" />
         </div>
-        <div className={`transition-opacity duration-500 ${cur.fading ? "opacity-0" : "opacity-100"}`}>
-          <div ref={listRef} className="mt-4 h-72 overflow-hidden">
-            <ol className="space-y-3">
-              {CALL_LINES.slice(0, cur.count).map((l, i) => (
-                <li key={i} className={`flex ${l.ai ? "" : "justify-end"} ${anim}`}>
-                  <div className={`max-w-[85%] min-w-0 break-words rounded-xl px-3.5 py-2.5 text-sm ${l.ai ? "bg-muted" : "bg-navy text-on-navy"}`}>
-                    <p className={`text-[11px] font-semibold ${l.ai ? "text-teal-strong" : "text-on-navy-muted"}`}>{l.ai ? "Terry, AI assistant" : "Candidate"}</p>
-                    <p className="mt-0.5">{l.text}</p>
-                  </div>
-                </li>
-              ))}
-              {cur.typing && (
-                <li className={`flex ${nextAi ? "" : "justify-end"} ${anim}`} aria-hidden>
-                  <div className={`flex gap-1 rounded-xl px-3.5 py-3 ${nextAi ? "bg-muted" : "bg-navy"}`}>
-                    {[0, 150, 300].map((d) => (
-                      <span key={d} className={`h-1.5 w-1.5 rounded-full animate-bounce ${nextAi ? "bg-muted-foreground" : "bg-on-navy-muted"}`} style={{ animationDelay: `${d}ms` }} />
-                    ))}
-                  </div>
-                </li>
-              )}
-            </ol>
+        <div ref={listRef} className="mt-4 h-72 overflow-y-auto">
+          <ol className="space-y-3">
+            {CALL_LINES.slice(0, playback.count).map((l, i) => (
+              <li key={i} className={`flex ${l.ai ? "" : "justify-end"} ${!reduced && i === playback.count - 1 ? anim : ""}`}>
+                <div className={`max-w-[85%] min-w-0 break-words rounded-xl px-3.5 py-2.5 text-sm ${l.ai ? "bg-muted" : "bg-navy text-on-navy"}`}>
+                  <p className={`text-[11px] font-semibold ${l.ai ? "text-teal-strong" : "text-on-navy-muted"}`}>{l.ai ? "Terry, AI assistant" : "Candidate"}</p>
+                  <p className="mt-0.5">{l.text}</p>
+                </div>
+              </li>
+            ))}
+            {playback.typing && (
+              <li className={`flex ${nextAi ? "" : "justify-end"} ${anim}`} aria-hidden>
+                <div className={`flex gap-1 rounded-xl px-3.5 py-3 ${nextAi ? "bg-muted" : "bg-navy"}`}>
+                  {[0, 150, 300].map((d) => (
+                    <span key={d} className={`h-1.5 w-1.5 rounded-full animate-bounce ${nextAi ? "bg-muted-foreground" : "bg-on-navy-muted"}`} style={{ animationDelay: `${d}ms` }} />
+                  ))}
+                </div>
+              </li>
+            )}
+          </ol>
+        </div>
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-secondary px-4 py-3">
+          <div className="min-w-0 text-xs text-muted-foreground">
+            {CALL_CHIPS.map((c, i) => (
+              <span key={c.label} className={`${reduced ? "" : "transition-opacity duration-500"} ${playback.count >= c.after ? "opacity-100" : "opacity-0"}`}>
+                {i > 0 && " · "}{c.label}
+              </span>
+            ))}
           </div>
-          <div className="mt-5 flex flex-wrap items-center justify-between gap-2 rounded-xl border bg-secondary px-4 py-3">
-            <div className="min-w-0 text-xs text-muted-foreground">
-              {CALL_CHIPS.map((c, i) => (
-                <span key={c.label} className={`${reduced ? "" : "transition-opacity duration-500"} ${cur.count >= c.after ? "opacity-100" : "opacity-0"}`}>
-                  {i > 0 && " · "}{c.label}
-                </span>
-              ))}
-            </div>
-            <span className={`inline-flex items-center gap-1 rounded-full bg-success px-2.5 py-1 text-xs font-semibold text-primary-foreground ${reduced ? "" : "transition-opacity duration-500"} ${ended ? "opacity-100" : "opacity-0"}`}>
-              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden /> Qualified
-            </span>
-          </div>
+          <span className={`inline-flex items-center gap-1 rounded-full bg-success px-2.5 py-1 text-xs font-semibold text-primary-foreground ${reduced ? "" : "transition-opacity duration-500"} ${ended ? "opacity-100" : "opacity-0"}`}>
+            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden /> Qualified
+          </span>
+        </div>
+        <div className="mt-2 flex h-7 items-center justify-end">
+          {ended && (
+            <button type="button" aria-label="Replay screening call demo" onClick={replayDemo}
+              className="inline-flex h-7 items-center gap-1.5 rounded-md border bg-background px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-muted focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2">
+              <RefreshCw className="h-3 w-3" aria-hidden /> Replay
+            </button>
+          )}
         </div>
       </div>
       <figcaption className="mt-3 text-center text-xs text-on-navy-muted">Illustrative example only. Not a real candidate or customer call.</figcaption>
